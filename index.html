@@ -449,7 +449,7 @@ function quoteTotals(lines, cfg){
 /* =========================================================================
    2.  STATE
    ========================================================================= */
-var DB   = null;    // baseline book from data.json (read-only)
+var DB   = null;    // the service book, loaded after sign-in (read-only)
 var U    = [];      // hydrated unit objects
 var C    = [];      // hydrated customer objects
 var byCust = {};    // customer index -> unit list
@@ -526,14 +526,15 @@ var Sync = {
     S.db.auth.onAuthStateChange(function(ev, session){
       var was = S.user && S.user.id;
       S.user = session ? session.user : null;
+      if (ev === "SIGNED_OUT") Book.close();
       if ((S.user && S.user.id) !== was){
-        if (S.user) setTimeout(function(){ S.run(); }, 0);   // never call the client inside its own callback
+        if (S.user) setTimeout(function(){ Book.open(); S.run(); }, 0);   // never call the client inside its own callback
         else S.last = null;
-        if (cur === "setup") render();
-      }
+        if (cur === "setup" || !DB) render();
+      } else if (ev === "INITIAL_SESSION" && !DB) render();
       S.paint();
     });
-    window.addEventListener("online",  function(){ S.run(); });
+    window.addEventListener("online",  function(){ if (!DB && S.user) Book.open(); S.run(); });
     window.addEventListener("offline", function(){ S.paint(); });
     document.addEventListener("visibilitychange", function(){ if (!document.hidden) S.run(); });
     // another tab on this device changed the saved work
@@ -647,7 +648,9 @@ var Sync = {
       el("p",{class:"small muted",id:"syncdetail",text:S.detail()}),
       el("div",{class:"row"},[
         el("button",{class:"btn sec",text:"Sync now",onclick:function(){ S.run(); }}),
-        el("button",{class:"btn sec",text:"Sign out",onclick:function(){ S.db.auth.signOut({scope:"local"}); }})
+        el("button",{class:"btn sec",text:"Sign out",onclick:function(){
+          confirmBox("Sign out of this device? The customer book is removed from it until you sign in again.", function(){
+            S.db.auth.signOut({scope:"local"}); }); }})
       ])
     ]);
     var mail = el("input",{type:"email",name:"email",autocomplete:"username",required:"required",id:"syncmail"});
@@ -655,8 +658,8 @@ var Sync = {
     var msg  = el("p",{class:"small",role:"alert",style:"margin:10px 0 0"});
     var go   = el("button",{class:"btn",type:"submit",text:"Sign in"});
     return el("div",{class:"card"},[
-      el("h3",{text:"Sync"}),
-      el("p",{class:"small",text:"Sign in once on each device to keep quotes and settings the same everywhere. Quotes already on this device are uploaded when you do."}),
+      el("h3",{text:"Sign in"}),
+      el("p",{class:"small",text:"Sign in once on each device to open your book. Quotes and settings stay the same everywhere, and quotes already on this device are uploaded."}),
       el("form",{class:"row",onsubmit:async function(e){
         e.preventDefault();
         if (!S.db){ msg.textContent = "Sync did not load. Reload the page and try again."; return; }
@@ -872,6 +875,7 @@ function renderTabs(){
 }
 
 function render(){
+  if (!DB){ renderGate(); return; }
   recompute();
   renderTabs();
   var v = $("view"); v.innerHTML = "";
@@ -1805,8 +1809,8 @@ function viewSetup(v){
                                         " in the file · "+DB.meta.customers+" customers · "+intf(DB.meta.units)+" units"})
     ]),
     el("p",{class:"small muted",style:"margin:11px 0 0",
-      text:"The book is baked into this page and read-only. Your quotes and settings are saved on this device, and sync to your other devices when you are signed in. " +
-           "When you pull a fresh export, send it over and I will rebuild the page against it."})
+      text:"The book is read-only and stored in your private database, not in this page. Your quotes and settings are saved on this device, and sync to your other devices when you are signed in. " +
+           "When you pull a fresh export, it needs loading into the database again."})
   ]));
 
   v.appendChild(el("div",{class:"card"},[
@@ -1827,16 +1831,73 @@ function viewSetup(v){
   v.appendChild(el("div",{class:"card"},[
     el("h3",{text:"Keep this link to yourself"}),
     el("p",{class:"small",text:"This page contains Crown customer names, addresses, serial numbers and PM pricing for "+
-      DB.meta.customers+" accounts. It sits behind your Vercel login. Do not share the link outside Crown."})
+      DB.meta.customers+" accounts. It opens only with your PM Desk sign-in. Do not share your sign-in outside Crown."})
   ]));
 }
 
 /* =========================================================================
    6.  BOOT
    ========================================================================= */
-function boot(data){
+/* The book lives in the database. A copy is kept on signed-in devices so the app opens fast. */
+var Book = {
+  KEY:"crown-pmdesk-book-v1", at:null, err:"", busy:false,
+  cached: function(){
+    try{
+      if (!localStorage.getItem("crown-pmdesk-auth")) return null;
+      return JSON.parse(localStorage.getItem(this.KEY));
+    }catch(e){ return null; }
+  },
+  use: function(row){ this.at = row.updated_at; hydrate(row.data); stampBook(); render(); },
+  open: async function(){
+    var B = this, uid = Sync.user && Sync.user.id;
+    if (B.busy || !uid) return;
+    B.busy = true; B.err = ""; if (!DB) render();
+    try{
+      var r = await Sync.db.from("book").select("updated_at").maybeSingle();
+      if (r.error) throw r.error;
+      if (r.data && (!DB || r.data.updated_at !== B.at)){
+        r = await Sync.db.from("book").select("data,updated_at").maybeSingle();
+        if (r.error) throw r.error;
+        if (r.data && Sync.user && Sync.user.id === uid){
+          try{ localStorage.setItem(B.KEY, JSON.stringify(r.data)); }catch(e){ /* no room — reload from the database next time */ }
+          // never swap the book out from under someone typing; the new copy is used on the next open
+          if (!DB || !$("view").contains(document.activeElement)) B.use(r.data);
+        }
+      } else if (!r.data){ B.close(); B.err = "This sign-in has no service book attached to it."; }
+    }catch(e){ B.err = "Could not load the book: " + ((e && e.message) || "no connection"); }
+    B.busy = false; if (!DB) render();
+  },
+  close: function(){
+    try{ localStorage.removeItem(this.KEY); }catch(e){}
+    DB = null; U = []; C = []; byCust = {}; ctx = {}; this.at = null; this.err = "";
+    $("brandsub").textContent = "Milwaukee County";
+    render();
+  }
+};
+function stampBook(){
+  $("brandsub").textContent = DB.meta.customers + " accounts · " + intf(DB.meta.units) + " units · data " + DB.meta.asof;
+}
+function renderGate(){
+  var v = $("view"); $("tabs").innerHTML = "";
+  // keep the form as it is while someone is typing in it
+  if (!Sync.user && $("syncmail") && v.contains($("syncmail"))) return;
+  v.innerHTML = "";
+  if (!Sync.user){ v.appendChild(Sync.card()); return; }
+  if (!Book.err){ v.appendChild(el("div",{class:"empty",text:"Loading the book…"})); return; }
+  v.appendChild(el("div",{class:"card"},[
+    el("h3",{text:"Could not open the book"}),
+    el("p",{text:Book.err}),
+    el("p",{class:"small muted",text:"Signed in as " + Sync.user.email + "."}),
+    el("div",{class:"row"},[
+      el("button",{class:"btn",text:"Try again",onclick:function(){ Book.open(); }}),
+      el("button",{class:"btn sec",text:"Sign out",onclick:function(){ Sync.db.auth.signOut({scope:"local"}); }})
+    ])
+  ]));
+}
+
+function boot(){
   load();
-  hydrate(data);
+  var kept = Book.cached();
   $("asof").value = isoDate(today);
   $("asof").addEventListener("change", function(){
     var d = parseDate(this.value); if (d){ today = d; render(); }
@@ -1844,10 +1905,10 @@ function boot(data){
   $("asof-today").addEventListener("click", function(){
     today = new Date(); $("asof").value = isoDate(today); render();
   });
-  $("brandsub").textContent = DB.meta.customers + " accounts · " + intf(DB.meta.units) + " units · data " + DB.meta.asof;
-  render();
+  if (kept && kept.data) Book.use(kept);
   Sync.start();
-  window.__PMDESK = { U:U, C:C, cfg:cfg, pmSchedule:pmSchedule, quoteTotals:quoteTotals,
+  if (!Sync.db) render();
+  window.__PMDESK = { get ready(){ return !!DB; }, cfg:cfg, pmSchedule:pmSchedule, quoteTotals:quoteTotals,
                       pmsInNextYear:pmsInNextYear, annualValue:annualValue, addMonths:addMonths,
                       parseDate:parseDate, isoDate:isoDate, daysBetween:daysBetween,
                       setToday:function(s){ today=parseDate(s); render(); },
@@ -1855,17 +1916,7 @@ function boot(data){
   document.dispatchEvent(new Event("pmdesk:ready"));
 }
 
-fetch("data.json")
-  .then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); })
-  .then(boot)
-  .catch(function(e){
-    $("view").innerHTML = "";
-    $("view").appendChild(el("div",{class:"card"},[
-      el("h3",{text:"Could not load the book"}),
-      el("p",{text:"data.json did not load: "+e.message}),
-      el("p",{class:"small muted",text:"Reload the page. If it keeps failing the data file needs republishing."})
-    ]));
-  });
+boot();
 })();
 </script>
 </body>
