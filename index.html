@@ -55,6 +55,10 @@ a{color:var(--accent-ink)}
 .brand .sub{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.09em;font-weight:600}
 .asof{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
 .asof input{background:var(--surface);border:1px solid var(--line);border-radius:5px;padding:3px 6px;font-size:12px}
+.chg{border-top:1px solid var(--line);padding:8px 0}
+.chg summary{cursor:pointer;font-weight:600}
+.chg ul{margin:8px 0 0;padding-left:18px;max-height:280px;overflow:auto;font-size:12.5px;overflow-wrap:anywhere}
+.chg li{margin-bottom:3px}
 .sync{background:none;border:1px solid var(--line);border-radius:12px;padding:3px 10px;font-size:12px;font-weight:600;
   color:var(--muted);cursor:pointer;white-space:nowrap}
 .sync::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:1px}
@@ -177,6 +181,7 @@ dialog{border:0}
 <main id="view"><div class="empty">Loading the book…</div></main>
 
 <script src="/vendor/supabase-js-2.121.0.js"></script>
+<script src="/book-import.js"></script>
 <script>
 (function(){
 "use strict";
@@ -618,7 +623,7 @@ var Sync = {
     saved.quotes = list; store();
     drawHistory();
     // refresh Setup only when nobody is typing in it
-    if (cur === "setup" && !$("view").contains(document.activeElement)) render();
+    if (cur === "setup" && !Imp.next && !$("view").contains(document.activeElement)) render();
   },
 
   status: function(){
@@ -1772,6 +1777,7 @@ function viewSetup(v){
     ]);
   }
   v.appendChild(Sync.card());
+  v.appendChild(Imp.card());
   v.appendChild(el("div",{class:"card"},[
     el("h3",{text:"Your details — these sign every email"}),
     el("div",{class:"row"},[ f("rep","Name"), f("repTitle","Title"), f("repPhone","Phone"), f("repEmail","Email") ])
@@ -1810,7 +1816,7 @@ function viewSetup(v){
     ]),
     el("p",{class:"small muted",style:"margin:11px 0 0",
       text:"The book is read-only and stored in your private database, not in this page. Your quotes and settings are saved on this device, and sync to your other devices when you are signed in. " +
-           "When you pull a fresh export, it needs loading into the database again."})
+           "When you pull a fresh export, load it with Update book on this page."})
   ]));
 
   v.appendChild(el("div",{class:"card"},[
@@ -1840,26 +1846,42 @@ function viewSetup(v){
    ========================================================================= */
 /* The book lives in the database. A copy is kept on signed-in devices so the app opens fast. */
 var Book = {
-  KEY:"crown-pmdesk-book-v1", at:null, err:"", busy:false,
+  KEY:"crown-pmdesk-book-v1", at:null, prev:null, err:"", busy:false,
   cached: function(){
     try{
       if (!localStorage.getItem("crown-pmdesk-auth")) return null;
       return JSON.parse(localStorage.getItem(this.KEY));
     }catch(e){ return null; }
   },
-  use: function(row){ this.at = row.updated_at; hydrate(row.data); stampBook(); render(); },
+  use: function(row){
+    var back = DB ? holdPlace() : null;
+    this.at = row.updated_at; hydrate(row.data); if (back) back(); stampBook(); render();
+  },
+  keep: function(row){
+    try{ localStorage.setItem(this.KEY, JSON.stringify({data:row.data, updated_at:row.updated_at})); }
+    catch(e){ try{ localStorage.removeItem(this.KEY); }catch(x){} }   // no room — reload from the database next time
+  },
+  // replace the stored book, only if nobody else changed it since this device last read it
+  save: async function(data){
+    var r = await Sync.db.from("book").update({data:data}).eq("updated_at", this.at).select("updated_at");
+    if (r.error) throw r.error;
+    if (!r.data.length){ this.open(); throw new Error("The book was changed on another device. It has been refreshed here, so choose the file again to compare"); }
+    var row = { data:data, updated_at:r.data[0].updated_at };
+    this.prev = DB.meta; this.keep(row); this.use(row);
+  },
   open: async function(){
     var B = this, uid = Sync.user && Sync.user.id;
     if (B.busy || !uid) return;
     B.busy = true; B.err = ""; if (!DB) render();
     try{
-      var r = await Sync.db.from("book").select("updated_at").maybeSingle();
+      var r = await Sync.db.from("book").select("updated_at,prev:previous_data->meta").maybeSingle();
       if (r.error) throw r.error;
+      if (r.data) B.prev = r.data.prev;
       if (r.data && (!DB || r.data.updated_at !== B.at)){
         r = await Sync.db.from("book").select("data,updated_at").maybeSingle();
         if (r.error) throw r.error;
         if (r.data && Sync.user && Sync.user.id === uid){
-          try{ localStorage.setItem(B.KEY, JSON.stringify(r.data)); }catch(e){ /* no room — reload from the database next time */ }
+          B.keep(r.data);
           // never swap the book out from under someone typing; the new copy is used on the next open
           if (!DB || !$("view").contains(document.activeElement)) B.use(r.data);
         }
@@ -1869,9 +1891,105 @@ var Book = {
   },
   close: function(){
     try{ localStorage.removeItem(this.KEY); }catch(e){}
-    DB = null; U = []; C = []; byCust = {}; ctx = {}; this.at = null; this.err = "";
+    DB = null; U = []; C = []; byCust = {}; ctx = {}; this.at = null; this.prev = null; this.err = ""; Imp.next = null; Imp.msg = "";
     $("brandsub").textContent = "Milwaukee County";
     render();
+  }
+};
+/* Accounts and units are referred to by position, which shifts in a new book. Note what is open, then find it again. */
+function holdPlace(){
+  var no = {}, key = function(u){ return C[u.cust].no + "|" + u.serial + "|" + u.pmSeries; };
+  ["account","qCust","chCust"].forEach(function(k){ if (ctx[k] !== undefined && ctx[k] !== null) no[k] = C[ctx[k]].no; });
+  var qu = ctx.qUnit !== undefined && ctx.qUnit !== null ? key(U[ctx.qUnit]) : null;
+  var rem = ctx.change ? Object.keys(ctx.change.remove).map(function(i){ return key(U[i]); }) : [];
+  return function(){
+    var cust = {}, unit = {};
+    C.forEach(function(c){ cust[c.no] = c.i; });
+    U.forEach(function(u){ unit[key(u)] = u.i; });
+    Object.keys(no).forEach(function(k){ ctx[k] = no[k] in cust ? cust[no[k]] : null; });
+    if (qu !== null) ctx.qUnit = qu in unit ? unit[qu] : null;
+    if (ctx.change){ ctx.change.remove = {}; rem.forEach(function(k){ if (k in unit) ctx.change.remove[unit[k]] = true; }); }
+  };
+}
+
+function why(e){
+  var m = (e && e.message) || "";
+  return !m || /fetch|network|load failed/i.test(m) ? "Could not reach the server. Check your connection and try again" : m;
+}
+/* Monthly update: pick the Excel export, see what changes, then load it. */
+var Imp = {
+  next:null, msg:"", bad:false, busy:"",
+  say: function(t, bad){ this.msg = t; this.bad = !!bad; this.busy = ""; if (cur === "setup") render(); },
+  read: async function(file){
+    var I = this; if (!file) return;
+    I.next = null; I.msg = ""; I.busy = "Reading " + file.name + "…"; render();
+    try{
+      if (!window.BookImport) throw new Error("The importer did not load. Reload the page and try again.");
+      if (file.size > 40 * 1048576) throw new Error("That file is too large to be the PM Master export.");
+      var out = await BookImport.parse(await file.arrayBuffer(), file.name, isoDate(new Date()));
+      if (!DB) return;
+      out.diff = BookImport.compare(DB, out.book); I.next = out; I.say("");
+    }catch(e){ I.say((e && e.message) || "Could not read that file.", true); }
+  },
+  load: async function(){
+    var I = this, n = I.next; if (!n || I.busy) return;
+    I.busy = "Loading…"; render();
+    try{ await Book.save(n.book); I.next = null; I.say("Book updated to " + n.book.meta.asof + ". Your other devices pick it up the next time they open."); }
+    catch(e){ I.say("Nothing was changed. " + why(e) + ".", true); }
+  },
+  undo: async function(){
+    var I = this; if (I.busy) return;
+    I.busy = "Restoring…"; render();
+    try{
+      var r = await Sync.db.from("book").select("previous_data").maybeSingle();
+      if (r.error) throw r.error;
+      if (!r.data || !r.data.previous_data) throw new Error("There is no earlier book to go back to");
+      await Book.save(r.data.previous_data); I.say("Restored the " + DB.meta.asof + " book.");
+    }catch(e){ I.say("Nothing was changed. " + why(e) + ".", true); }
+  },
+  card: function(){
+    var I = this, kids = [el("h3",{text:"Update book"})];
+    var status = el("p",{class:"small",role:"status",style:"margin:10px 0 0" + (I.bad ? ";color:var(--crit)" : ""),text:I.busy || I.msg});
+    if (!Sync.user){ kids.push(el("p",{class:"small",text:"Waiting for your sign-in to finish connecting."})); return el("div",{class:"card"},kids); }
+    if (I.next) kids = kids.concat(I.review());
+    else {
+      var pick = el("input",{type:"file",id:"bookfile",accept:".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",style:"display:none",onchange:function(){ I.read(this.files[0]); }});
+      kids.push(el("p",{class:"small",text:"Choose the new PM Master Excel export. You will see what changed before anything is replaced. The spreadsheet stays on this device; only the Milwaukee County lines are stored."}));
+      kids.push(el("div",{class:"row"},[ pick,
+        el("button",{class:"btn",text:"Choose Excel file",disabled:I.busy?"disabled":null,onclick:function(){ pick.click(); }}),
+        Book.prev ? el("button",{class:"btn sec",text:"Switch back to " + Book.prev.asof + " book",disabled:I.busy?"disabled":null,onclick:function(){
+          confirmBox("Replace the current " + DB.meta.asof + " book with the " + Book.prev.asof + " one? You can switch again afterward.", function(){ I.undo(); }); }}) : null ]));
+    }
+    kids.push(status);
+    return el("div",{class:"card"},kids);
+  },
+  review: function(){
+    var I = this, d = I.next.diff, m = I.next.book.meta, out = [], alerts = I.next.notes.slice();
+    var sign = function(n, f){ return n ? (n > 0 ? "+" : "−") + f(Math.abs(n)) : "no change"; };
+    if (m.asof < DB.meta.asof) alerts.unshift("This export (" + m.asof + ") is older than your current book (" + DB.meta.asof + ")");
+    else if (m.asof === DB.meta.asof) alerts.unshift("This export has the same date as your current book");
+    if (d.linesB < d.linesA * 0.85) alerts.unshift("This export has " + intf(d.linesA - d.linesB) + " fewer PM lines than your current book. Make sure it is the full export");
+    out.push(el("p",{class:"small"},[el("b",{text:m.source}), " · data as of " + m.asof + " · replaces the " + DB.meta.asof + " book"]));
+    if (alerts.length) out.push(el("div",{class:"note",role:"alert"},[el("b",{text:"Check first. "}), alerts.join(". ") + "."]));
+    out.push(el("dl",{class:"kv"},[
+      el("dt",{text:"Accounts"}), el("dd",{class:"small",text:intf(d.custA)+" → "+intf(d.custB)+" ("+sign(d.custB-d.custA,intf)+")"}),
+      el("dt",{text:"PM lines"}), el("dd",{class:"small",text:intf(d.linesA)+" → "+intf(d.linesB)+" ("+sign(d.linesB-d.linesA,intf)+")"}),
+      el("dt",{text:"PM value per year"}), el("dd",{class:"small",text:money(d.yearA)+" → "+money(d.yearB)+" ("+sign(Math.round(d.yearB)-Math.round(d.yearA),money)+")"})
+    ]));
+    var any = false;
+    [["custAdded","new account","new accounts"],["custGone","account no longer listed","accounts no longer listed"],
+     ["unitAdded","new unit","new units"],["unitGone","unit no longer listed","units no longer listed"],
+     ["moved","unit moved to another account","units moved to another account"],["price","PM price change","PM price changes"]].forEach(function(x){
+      var L = d[x[0]]; if (!L.length) return; any = true;
+      out.push(el("details",{class:"chg"},[ el("summary",{text:intf(L.length)+" "+(L.length===1?x[1]:x[2])}),
+        el("ul",{},L.map(function(t){ return el("li",{text:t}); })) ]));
+    });
+    if (!any) out.push(el("p",{class:"small",text:"No accounts, units or prices changed. Dates, meters or technicians may have."}));
+    out.push(el("div",{class:"row",style:"margin-top:12px"},[
+      el("button",{class:"btn",text:"Load this book",disabled:I.busy?"disabled":null,onclick:function(){ I.load(); }}),
+      el("button",{class:"btn sec",text:"Cancel",disabled:I.busy?"disabled":null,onclick:function(){ I.next = null; I.say(""); }})
+    ]));
+    return out;
   }
 };
 function stampBook(){
