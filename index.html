@@ -55,6 +55,12 @@ a{color:var(--accent-ink)}
 .brand .sub{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.09em;font-weight:600}
 .asof{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
 .asof input{background:var(--surface);border:1px solid var(--line);border-radius:5px;padding:3px 6px;font-size:12px}
+.sync{background:none;border:1px solid var(--line);border-radius:12px;padding:3px 10px;font-size:12px;font-weight:600;
+  color:var(--muted);cursor:pointer;white-space:nowrap}
+.sync::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:1px}
+.sync[data-state="ok"]::before{background:#2e9e5b}
+.sync[data-state="warn"]::before{background:var(--crit)}
+.sync:hover{color:var(--fg)}
 .tabs{max-width:1240px;margin:0 auto;display:flex;gap:2px;overflow-x:auto;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{background:none;border:0;border-bottom:3px solid transparent;padding:9px 13px 8px;cursor:pointer;
@@ -159,6 +165,7 @@ dialog{border:0}
       <h1>Crown <b>PM Desk</b></h1>
       <span class="sub" id="brandsub">Milwaukee County</span>
     </div>
+    <button class="sync" id="syncchip" type="button" aria-live="polite">Saved on this device</button>
     <label class="asof">As of
       <input type="date" id="asof">
       <button class="btn sec sm" id="asof-today" type="button">Today</button>
@@ -169,6 +176,7 @@ dialog{border:0}
 
 <main id="view"><div class="empty">Loading the book…</div></main>
 
+<script src="/vendor/supabase-js-2.121.0.js"></script>
 <script>
 (function(){
 "use strict";
@@ -457,6 +465,16 @@ var saved = { quotes:[], changes:[], touch:{} };   // local overlay
 var today = new Date();
 var LS = "crown-pmdesk-v1";
 
+/* What still has to reach the server. Kept with the saved work so nothing is lost offline. */
+var pend = { up:{}, del:{}, cfg:false, uid:null };
+var storageOK = true;
+
+function newId(){
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  var b = crypto.getRandomValues(new Uint8Array(16)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+  var h = Array.prototype.map.call(b,function(x){ return (x<16?"0":"")+x.toString(16); }).join("");
+  return h.slice(0,8)+"-"+h.slice(8,12)+"-"+h.slice(12,16)+"-"+h.slice(16,20)+"-"+h.slice(20);
+}
 function load(){
   try{
     var r = localStorage.getItem(LS);
@@ -464,13 +482,198 @@ function load(){
       var o = JSON.parse(r);
       if (o.cfg)   cfg   = Object.assign({}, DEFAULTS, o.cfg);
       if (o.saved) saved = Object.assign({quotes:[],changes:[],touch:{}}, o.saved);
+      if (o.pend)  pend  = Object.assign({up:{},del:{},cfg:false,uid:null}, o.pend);
     }
   }catch(e){ /* storage unavailable — run in memory */ }
+  // quotes saved before sync existed: give each an id and queue it for upload
+  var n = saved.quotes.length, changed = false;
+  saved.quotes.forEach(function(q, i){
+    if (q.id) return;
+    var d = parseDate(q.date) || new Date();
+    q.id = newId(); q.at = new Date(d.getTime() + (n - i) * 1000).toISOString();
+    pend.up[q.id] = 1; changed = true;
+  });
+  if (changed) store();
 }
-function persist(){
-  try{ localStorage.setItem(LS, JSON.stringify({cfg:cfg, saved:saved})); }
-  catch(e){ /* quota or blocked — ignore, UI still works */ }
+function store(){
+  try{ localStorage.setItem(LS, JSON.stringify({cfg:cfg, saved:saved, pend:pend})); storageOK = true; }
+  catch(e){ storageOK = false; }
 }
+function persist(){ store(); Sync.soon(); }
+function persistCfg(){ pend.cfg = true; Sync.cfgRev++; persist(); }
+function addQuote(q){
+  q.id = newId(); q.at = new Date().toISOString();
+  saved.quotes.unshift(q); pend.up[q.id] = 1; persist();
+}
+function dropQuote(id){
+  saved.quotes = saved.quotes.filter(function(q){ return q.id !== id; });
+  delete pend.up[id]; pend.del[id] = 1; persist();
+}
+
+/* =========================================================================
+   2b. SYNC — this device is the working copy; Supabase carries it between devices
+   ========================================================================= */
+var Sync = {
+  URL: "https://gidvkaebtavovoqyotwg.supabase.co",
+  KEY: "sb_publishable_k09x0P2QSlC9GB5OTYnZKA_MmRSQLMZ",   // public by design; row security guards the data
+  db:null, user:null, busy:false, again:false, err:"", last:null, cfgRev:0, timer:null,
+
+  start: function(){
+    var S = this;
+    $("syncchip").addEventListener("click", function(){ cur = "setup"; render(); window.scrollTo(0,0); });
+    if (!window.supabase){ S.err = "Sync did not load"; S.paint(); return; }
+    S.db = window.supabase.createClient(S.URL, S.KEY, { auth:{ detectSessionInUrl:false, storageKey:"crown-pmdesk-auth" } });
+    S.db.auth.onAuthStateChange(function(ev, session){
+      var was = S.user && S.user.id;
+      S.user = session ? session.user : null;
+      if ((S.user && S.user.id) !== was){
+        if (S.user) setTimeout(function(){ S.run(); }, 0);   // never call the client inside its own callback
+        else S.last = null;
+        if (cur === "setup") render();
+      }
+      S.paint();
+    });
+    window.addEventListener("online",  function(){ S.run(); });
+    window.addEventListener("offline", function(){ S.paint(); });
+    document.addEventListener("visibilitychange", function(){ if (!document.hidden) S.run(); });
+    // another tab on this device changed the saved work
+    window.addEventListener("storage", function(e){
+      if (e.key === LS && e.newValue){ load(); drawHistory(); S.paint(); }
+    });
+    setInterval(function(){ if (!document.hidden) S.run(); }, 60000);
+    S.paint();
+  },
+  soon: function(){
+    var S = this; S.paint(); clearTimeout(S.timer);
+    S.timer = setTimeout(function(){ S.run(); }, 700);
+  },
+  waiting: function(){ return Object.keys(pend.up).length + Object.keys(pend.del).length + (pend.cfg ? 1 : 0); },
+
+  run: async function(){
+    var S = this;
+    if (!S.db || !S.user) return;
+    if (S.busy){ S.again = true; return; }
+    if (navigator.onLine === false){ S.paint(); return; }
+    S.busy = true; S.again = false; S.paint();
+    try{ await S.cycle(S.user.id); S.err = ""; S.last = new Date(); }
+    catch(e){ S.err = (e && e.message) || "Could not reach the server"; }
+    S.busy = false; S.paint();
+    if (S.again && !S.err) S.run();
+  },
+  cycle: async function(uid){
+    var S = this, res;
+    var ok = function(r){ if (r.error) throw r.error; return r; };
+    var current = function(){ if (!S.user || S.user.id !== uid) throw new Error("Signed out during sync"); };
+
+    if (pend.uid && pend.uid !== uid){          // a different person signed in here: do not mix their work
+      saved = {quotes:[],changes:[],touch:{}}; cfg = Object.assign({}, DEFAULTS);
+      pend = {up:{},del:{},cfg:false,uid:null};
+    }
+    pend.uid = uid; store();
+
+    // 1. send
+    var up = saved.quotes.filter(function(q){ return pend.up[q.id]; });
+    for (var i = 0; i < up.length; i += 200){
+      var batch = up.slice(i, i + 200);
+      ok(await S.db.from("quotes").upsert(batch.map(function(q){
+        var d = Object.assign({}, q); delete d.id; delete d.at;
+        return { id:q.id, user_id:uid, created_at:q.at, data:d };
+      }), { onConflict:"id", ignoreDuplicates:true }));
+      current(); batch.forEach(function(q){ delete pend.up[q.id]; }); store();
+    }
+    var del = Object.keys(pend.del);
+    for (i = 0; i < del.length; i += 100){
+      var ids = del.slice(i, i + 100);
+      ok(await S.db.from("quotes").delete().in("id", ids));
+      current(); ids.forEach(function(id){ delete pend.del[id]; }); store();
+    }
+    // 2. settings: a change made here wins, otherwise take the server copy
+    if (!pend.cfg){
+      res = ok(await S.db.from("settings").select("data").eq("user_id", uid).maybeSingle()); current();
+      if (!res.data) pend.cfg = true;
+      else if (!pend.cfg) cfg = Object.assign({}, DEFAULTS, res.data.data);
+    }
+    if (pend.cfg){
+      var rev = S.cfgRev;
+      ok(await S.db.from("settings").upsert({ user_id:uid, data:cfg, updated_at:new Date().toISOString() }));
+      current(); if (rev === S.cfgRev) pend.cfg = false;
+    }
+    // 3. receive every quote, a page at a time
+    var rows = [], page = 500;
+    for (;;){
+      res = ok(await S.db.from("quotes").select("id,created_at,data")
+        .order("created_at",{ascending:false}).order("id").range(rows.length, rows.length + page - 1));
+      current(); rows = rows.concat(res.data);
+      if (res.data.length < page) break;
+    }
+    // anything saved or deleted here while we were waiting still counts
+    var got = {}, list = [];
+    rows.forEach(function(r){
+      if (pend.del[r.id] || got[r.id]) return;
+      got[r.id] = 1; list.push(Object.assign({}, r.data, { id:r.id, at:r.created_at }));
+    });
+    saved.quotes.forEach(function(q){ if (pend.up[q.id] && !got[q.id]) list.push(q); });
+    list.sort(function(a,b){ return new Date(b.at) - new Date(a.at); });
+    saved.quotes = list; store();
+    drawHistory();
+    // refresh Setup only when nobody is typing in it
+    if (cur === "setup" && !$("view").contains(document.activeElement)) render();
+  },
+
+  status: function(){
+    var S = this, n = S.waiting();
+    if (!storageOK && !S.user) return ["warn","Not saving — browser storage is full or blocked"];
+    if (!S.user) return ["", "Sign in to sync"];
+    if (navigator.onLine === false) return ["", n ? "Offline — "+n+" waiting" : "Offline"];
+    if (S.err)  return ["warn", "Sync problem"];
+    if (S.busy || n) return ["", "Syncing…"];
+    return ["ok", "Synced"];
+  },
+  paint: function(){
+    var st = this.status(), c = $("syncchip");
+    c.textContent = st[1]; c.setAttribute("data-state", st[0]);
+    var d = $("syncdetail"); if (d) d.textContent = this.detail();
+  },
+  detail: function(){
+    if (this.err) return "Last try failed: " + this.err + ". Your work is safe on this device and will retry.";
+    if (this.last) return "Last synced " + this.last.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}) + ".";
+    return "";
+  },
+  card: function(){
+    var S = this;
+    if (S.user) return el("div",{class:"card"},[
+      el("h3",{text:"Sync"}),
+      el("p",{class:"small",text:"Signed in as " + S.user.email + ". Quotes and settings sync to every device you sign in on."}),
+      el("p",{class:"small muted",id:"syncdetail",text:S.detail()}),
+      el("div",{class:"row"},[
+        el("button",{class:"btn sec",text:"Sync now",onclick:function(){ S.run(); }}),
+        el("button",{class:"btn sec",text:"Sign out",onclick:function(){ S.db.auth.signOut({scope:"local"}); }})
+      ])
+    ]);
+    var mail = el("input",{type:"email",name:"email",autocomplete:"username",required:"required",id:"syncmail"});
+    var pass = el("input",{type:"password",name:"password",autocomplete:"current-password",required:"required",id:"syncpass"});
+    var msg  = el("p",{class:"small",role:"alert",style:"margin:10px 0 0"});
+    var go   = el("button",{class:"btn",type:"submit",text:"Sign in"});
+    return el("div",{class:"card"},[
+      el("h3",{text:"Sync"}),
+      el("p",{class:"small",text:"Sign in once on each device to keep quotes and settings the same everywhere. Quotes already on this device are uploaded when you do."}),
+      el("form",{class:"row",onsubmit:async function(e){
+        e.preventDefault();
+        if (!S.db){ msg.textContent = "Sync did not load. Reload the page and try again."; return; }
+        go.disabled = true; go.textContent = "Signing in…"; msg.textContent = "";
+        var r;
+        try{ r = await S.db.auth.signInWithPassword({ email:mail.value.trim(), password:pass.value }); }
+        catch(x){ r = { error:x }; }
+        go.disabled = false; go.textContent = "Sign in";
+        if (r.error) msg.textContent = /invalid login/i.test(r.error.message) ? "That email and password do not match." : "Could not sign in: " + r.error.message;
+      }},[
+        el("div",{class:"field",style:"min-width:220px"},[el("label",{for:"syncmail",text:"Email"}),mail]),
+        el("div",{class:"field",style:"min-width:180px"},[el("label",{for:"syncpass",text:"Password"}),pass]),
+        go
+      ]), msg
+    ]);
+  }
+};
 
 function toast(msg){
   var t = el("div",{class:"toast",text:msg});
@@ -1138,9 +1341,9 @@ function viewQuote(v){
       el("button",{class:"btn",text:"Copy as email",onclick:function(){ copy(quoteEmail(c,u,Q), "Quote email copied"); }}),
       el("button",{class:"btn sec",text:"Save to history",disabled:c?null:"disabled",onclick:function(){
         var t = quoteTotals(Q.lines, cfg);
-        saved.quotes.unshift({ num:Q.num, date:isoDate(today), cust:c?c.name:"", custIdx:c?c.i:null,
+        addQuote({ num:Q.num, date:isoDate(today), cust:c?c.name:"", custIdx:c?c.i:null,
           serial:u?u.serial:"", total:t.total, why:Q.why });
-        persist(); toast("Saved to quote history"); render();
+        toast("Saved to quote history"); render();
       }}),
       el("button",{class:"btn sec",text:"New quote",onclick:function(){
         ctx.quote=null; ctx.qUnit=null; render();
@@ -1148,17 +1351,25 @@ function viewQuote(v){
     ])
   ]));
 
+  v.appendChild(el("div",{id:"qhist"}));
+  drawHistory();
+}
+
+/* redrawn on its own so an incoming sync never disturbs a quote being typed */
+function drawHistory(){
+  var v = $("qhist"); if (!v) return;
+  v.innerHTML = "";
   if (saved.quotes.length){
     var qt = el("tbody",{});
-    saved.quotes.slice(0,14).forEach(function(q,i){
+    saved.quotes.slice(0,14).forEach(function(q){
       qt.appendChild(el("tr",{},[
         el("td",{class:"mono small",text:q.num}),
         el("td",{class:"small",text:q.date}),
         el("td",{class:"small",text:q.cust}),
         el("td",{class:"tiny mono",text:q.serial||"—"}),
         el("td",{class:"mono right",text:money2(q.total)}),
-        el("td",{},[el("button",{class:"btn sm sec",text:"✕",onclick:function(){
-          saved.quotes.splice(i,1); persist(); render(); }})])
+        el("td",{},[el("button",{class:"btn sm sec",text:"✕","aria-label":"Delete quote "+q.num,onclick:function(){
+          dropQuote(q.id); drawHistory(); }})])
       ]));
     });
     v.appendChild(el("div",{class:"card"},[ el("h3",{text:"Quote history ("+saved.quotes.length+")"}),
@@ -1171,7 +1382,10 @@ function viewQuote(v){
 function nextQuoteNo(){
   var d = today, p=function(n){return (n<10?"0":"")+n;};
   var stem = "Q-"+String(d.getFullYear()).slice(2)+p(d.getMonth()+1)+p(d.getDate());
-  var n = saved.quotes.filter(function(q){ return String(q.num||"").indexOf(stem)===0; }).length + 1;
+  var n = saved.quotes.reduce(function(m,q){          // next after the highest used, so deletes never cause a repeat
+    var num = String(q.num||"");
+    return num.indexOf(stem+"-")===0 ? Math.max(m, parseInt(num.slice(stem.length+1),10)||0) : m;
+  }, 0) + 1;
   return stem+"-"+p(n);
 }
 
@@ -1550,15 +1764,16 @@ function viewSetup(v){
     return el("div",{class:"field",style:"min-width:160px"},[
       el("label",{text:label}),
       el("input",{type:type||"text",step:step||null,value:cfg[key],
-        oninput:function(){ cfg[key] = (type==="number") ? (this.value===""?0:+this.value) : this.value; persist(); }})
+        oninput:function(){ cfg[key] = (type==="number") ? (this.value===""?0:+this.value) : this.value; persistCfg(); }})
     ]);
   }
+  v.appendChild(Sync.card());
   v.appendChild(el("div",{class:"card"},[
     el("h3",{text:"Your details — these sign every email"}),
     el("div",{class:"row"},[ f("rep","Name"), f("repTitle","Title"), f("repPhone","Phone"), f("repEmail","Email") ])
   ]));
 
-  var tb = el("select",{onchange:function(){ cfg.taxBase=this.value; persist(); }});
+  var tb = el("select",{onchange:function(){ cfg.taxBase=this.value; persistCfg(); }});
   [["parts_labor","Parts + labor"],["parts","Parts only"],["none","No tax"]].forEach(function(o){
     tb.appendChild(el("option",{value:o[0],text:o[1],selected:cfg.taxBase===o[0]?"selected":null}));
   });
@@ -1590,7 +1805,7 @@ function viewSetup(v){
                                         " in the file · "+DB.meta.customers+" customers · "+intf(DB.meta.units)+" units"})
     ]),
     el("p",{class:"small muted",style:"margin:11px 0 0",
-      text:"The book is baked into this page and read-only. Your quotes, changes and settings are saved in this browser only. " +
+      text:"The book is baked into this page and read-only. Your quotes and settings are saved on this device, and sync to your other devices when you are signed in. " +
            "When you pull a fresh export, send it over and I will rebuild the page against it."})
   ]));
 
@@ -1601,8 +1816,9 @@ function viewSetup(v){
       el("button",{class:"btn sec",text:"Copy backup (JSON)",onclick:function(){
         copy(JSON.stringify({cfg:cfg,saved:saved},null,2), "Backup copied"); }}),
       el("button",{class:"btn danger",text:"Clear saved work",onclick:function(){
-        confirmBox("Delete all saved quotes and reset your settings? This cannot be undone.", function(){
-          saved={quotes:[],changes:[],touch:{}}; cfg=Object.assign({},DEFAULTS); persist(); render(); toast("Cleared");
+        confirmBox("Delete all saved quotes and reset your settings" + (Sync.user ? " on every synced device" : "") + "? This cannot be undone.", function(){
+          saved.quotes.forEach(function(q){ delete pend.up[q.id]; pend.del[q.id]=1; });
+          saved={quotes:[],changes:[],touch:{}}; cfg=Object.assign({},DEFAULTS); persistCfg(); render(); toast("Cleared");
         });
       }})
     ])
@@ -1630,6 +1846,7 @@ function boot(data){
   });
   $("brandsub").textContent = DB.meta.customers + " accounts · " + intf(DB.meta.units) + " units · data " + DB.meta.asof;
   render();
+  Sync.start();
   window.__PMDESK = { U:U, C:C, cfg:cfg, pmSchedule:pmSchedule, quoteTotals:quoteTotals,
                       pmsInNextYear:pmsInNextYear, annualValue:annualValue, addMonths:addMonths,
                       parseDate:parseDate, isoDate:isoDate, daysBetween:daysBetween,
